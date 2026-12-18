@@ -314,6 +314,12 @@ class WorldModel(nn.Module):
         for m in self._routed_memories():
             m.route = route
 
+    def hold_memory_plan(self, hold):
+        """While held, the routed memories route once, at their next call, and reuse that for every
+        later call; only for calls whose tokens keep the same route. Either way the last one is dropped."""
+        for m in self._routed_memories():
+            m.hold_plan, m.plan = hold, None
+
     @torch.no_grad()
     def frame_route(self, flattened_sample):
         """The route of tokens with no observed frame: the encoder embedding of the decoded frame."""
@@ -457,6 +463,9 @@ class WorldModel(nn.Module):
         context_latent = self.encode_obs(sample_obs)
         obs_route = self._obs_route
         for i in range(sample_obs.shape[1]):  # context_length is sample_obs.shape[1]
+            if obs_route is not None and i == sample_obs.shape[1] - 1:
+                # Imagined tokens keep this frame's context ("context" routes): route them once.
+                self.hold_memory_plan(self.memory_route_kind == "context")
             last_obs_hat, last_reward_hat, last_termination_hat, last_latent, last_dist_feat = self.predict_next(
                 context_latent[:, i:i+1],
                 sample_action[:, i:i+1],
@@ -484,6 +493,7 @@ class WorldModel(nn.Module):
                 obs_hat_list.append(last_obs_hat[::imagine_batch_size//16])  # uniform sample vec_env
 
         self._rollout_context = None
+        self.hold_memory_plan(False)
         if log_video:
             logger.log("Imagine/predict_video", torch.clamp(torch.cat(obs_hat_list, dim=1), 0, 1).cpu().float().detach().numpy(), step=step)
 
