@@ -110,16 +110,51 @@ class StochasticTransformerKVCache(nn.Module):
         '''
         Forward pass with kv_cache, cache stored in self.kv_cache_list
         '''
+        feats, self.kv_cache_list = self.step_with_kv_cache(samples, action, self.kv_cache_list)
+        return feats
+
+    def step_with_kv_cache(self, samples, action, kv_cache_list):
+        '''
+        forward_with_kv_cache without side effects: the cache goes in and the extended cache
+        comes out (what a compiled or CUDA-graphed imagination step needs)
+        '''
         assert samples.shape[1] == 1
-        mask = get_vector_mask(self.kv_cache_list[0].shape[1]+1, samples.device)
+        mask = get_vector_mask(kv_cache_list[0].shape[1]+1, samples.device)
 
         action = encode_action(action, self.action_dim, self.action_kind)
         feats = self.stem(torch.cat([samples, action], dim=-1))
-        feats = self.position_encoding.forward_with_position(feats, position=self.kv_cache_list[0].shape[1])
+        feats = self.position_encoding.forward_with_position(feats, position=kv_cache_list[0].shape[1])
         feats = self.layer_norm(feats)
 
+        new_cache = []
         for idx, layer in enumerate(self.layer_stack):
-            self.kv_cache_list[idx] = torch.cat([self.kv_cache_list[idx], feats], dim=1)
-            feats, attn = layer(feats, self.kv_cache_list[idx], self.kv_cache_list[idx], mask)
+            kv = torch.cat([kv_cache_list[idx], feats], dim=1)
+            new_cache.append(kv)
+            feats, attn = layer(feats, kv, kv, mask)
 
-        return feats
+        return feats, new_cache
+
+    def step_with_static_cache(self, samples, action, kv_cache_list, position):
+        '''
+        step_with_kv_cache with a cache of fixed length: ``kv_cache_list`` holds (B, L, D) tensors
+        whose first ``position`` entries are filled, ``position`` a one-element long tensor. The
+        new frame goes into slot ``position`` and attention masks the slots after it, so every
+        step has the same shapes (one CUDA graph serves them all) and computes what
+        step_with_kv_cache does on the filled prefix.
+        '''
+        assert samples.shape[1] == 1
+        length = kv_cache_list[0].shape[1]
+        mask = (torch.arange(length, device=samples.device) <= position).view(1, 1, length)
+
+        action = encode_action(action, self.action_dim, self.action_kind)
+        feats = self.stem(torch.cat([samples, action], dim=-1))
+        feats = feats + self.position_encoding.pos_emb(position).view(1, 1, -1)
+        feats = self.layer_norm(feats)
+
+        new_cache = []
+        for idx, layer in enumerate(self.layer_stack):
+            kv = kv_cache_list[idx].index_copy(1, position, feats)
+            new_cache.append(kv)
+            feats, attn = layer(feats, kv, kv, mask)
+
+        return feats, new_cache

@@ -215,6 +215,38 @@ class CategoricalKLDivLossWithFreeBits(nn.Module):
         return kl_div, real_kl_div
 
 
+class CudaGraphFallback(RuntimeError):
+    """A compiled imagination step would leave CUDA graphs (see fail_on_cudagraph_fallback)."""
+
+
+def fail_on_cudagraph_fallback():
+    """Make torch's CUDA graph trees raise instead of quietly running without CUDA graphs.
+
+    Two cases: a graph that must be recorded again because an input it treats as fixed in memory
+    moved (unexpected re-recording; each recording holds device memory, so repeated ones grow it
+    without bound), and a graph skipped altogether (e.g. an input mutation it cannot manage).
+    torch would log a hint and carry on, eagerly or with ever more recordings; this raises
+    CudaGraphFallback with torch's reason instead, so the run stops where it can be diagnosed.
+    Patches torch internals (checked: torch 2.12), and fails loudly if they have moved.
+    """
+    from torch._inductor import cudagraph_trees as trees
+    manager = trees.CUDAGraphTreeManager
+    if not hasattr(manager, "exceed_rerecord_limit") or not hasattr(trees, "log_cudagraph_skip_and_bump_counter"):
+        raise CudaGraphFallback("torch's CUDA graph trees changed: the fallback guard needs updating")
+    if getattr(manager, "_fail_on_fallback", False):
+        return
+
+    def exceed_rerecord_limit(self, node_id, function_id):   # any unexpected re-recording
+        return self.num_rerecord[node_id][function_id] > 0
+
+    def fail(msg):
+        raise CudaGraphFallback(f"CUDA graphs would be skipped or re-recorded: {msg}")
+
+    manager.exceed_rerecord_limit = exceed_rerecord_limit
+    trees.log_cudagraph_skip_and_bump_counter = fail
+    manager._fail_on_fallback = True
+
+
 class WorldModel(nn.Module):
     def __init__(self, in_channels, action_dim,
                  transformer_max_length, transformer_hidden_dim, transformer_num_layers, transformer_num_heads,
@@ -247,6 +279,10 @@ class WorldModel(nn.Module):
         self.route_override = None
         self.imagine_batch_size = -1
         self.imagine_batch_length = -1
+        # torch.compile options for the imagined steps (None: eager), e.g. {"mode":
+        # "reduce-overhead"}: CUDA graphs, which replay a step's many small kernels as one launch.
+        self.compile_imagination = None
+        self._compiled_step = None
 
         # Baseline method: EWC (Elastic Weight Consolidation)
         # Initialise EWC-related attributes.
@@ -375,20 +411,88 @@ class WorldModel(nn.Module):
                 aligned = obs_route is not None and obs_route.shape[:2] == latent.shape[:2]
                 self.set_memory_route(obs_route if aligned else self._unobserved_route(latent))
             dist_feat = self.storm_transformer(latent, action, temporal_mask)
-            self.set_memory_route(None)
             last_dist_feat = dist_feat[:, -1:]
+            if self._routing_live():   # a memory beside the prior head reads the last token only
+                route = self._routed_memories()[0].route
+                self.set_memory_route(route[:, -1:])
             prior_logits = self.dist_head.forward_prior(last_dist_feat)
+            self.set_memory_route(None)
             prior_sample = self.stright_throught_gradient(prior_logits, sample_mode="random_sample")
             prior_flattened_sample = self.flatten_sample(prior_sample)
         return prior_flattened_sample, last_dist_feat
 
-    def predict_next(self, last_flattened_sample, action, log_video=True, route=None):
+    def _next_step(self, latent, action, kv_cache_list):
+        """One cached transformer step and its prior logits, without side effects."""
+        with torch.autocast(device_type=latent.device.type, dtype=torch.bfloat16, enabled=self.use_amp):
+            dist_feat, kv_cache_list = self.storm_transformer.step_with_kv_cache(latent, action, kv_cache_list)
+            prior_logits = self.dist_head.forward_prior(dist_feat)   # a memory there reads the route too
+        return dist_feat, prior_logits, kv_cache_list
+
+    def _static_step(self, latent, action, kv_cache_list, position, routes, plans):
+        """_next_step on a fixed-length cache (StochasticTransformerKVCache.step_with_static_cache).
+
+        ``routes`` and ``plans``: each routed memory's route and held plan, passed in so that a
+        compiled step takes them as inputs. Read from the modules instead, they would be static
+        inputs of the CUDA graph, and every rollout's new ones would make it record again."""
+        for m, route, plan in zip(self._routed_memories(), routes, plans):
+            m.route, m.plan = route, plan
+        with torch.autocast(device_type=latent.device.type, dtype=torch.bfloat16, enabled=self.use_amp):
+            dist_feat, kv_cache_list = self.storm_transformer.step_with_static_cache(
+                latent, action, kv_cache_list, position)
+            prior_logits = self.dist_head.forward_prior(dist_feat)
+        return dist_feat, prior_logits, kv_cache_list
+
+    def _compiled_static_step(self):
+        if self._compiled_step is None:
+            import torch._dynamo
+            # a recompilation per new shape (maps per memory read: 1, 2, 4, 8 or 16)
+            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+            fail_on_cudagraph_fallback()
+            torch._logging.set_logs(perf_hints=True)   # CUDA-graph warnings into the log
+            self._compiled_step = torch.compile(self._static_step, **self.compile_imagination)
+        return self._compiled_step
+
+    def reset_compiled_imagination(self):
+        """Drop the compiled imagination step and every CUDA graph, and free their memory
+        (torch._dynamo.reset shuts torch's CUDA graph trees down): for when a memory table was
+        replaced by a larger one, which a recorded graph would still read at its old address.
+        The next rollout compiles and records again."""
+        if self._compiled_step is None:
+            return
+        import gc
+        import torch._dynamo
+        self._compiled_step = None
+        # The last rollout's attention cache is graph output, in the graphs' private memory pool:
+        # holding it would keep that pool alive after the reset.
+        self.storm_transformer.kv_cache_list = []
+        for m in self._routed_memories():
+            m.route, m.plan = None, None
+        torch._dynamo.reset()        # shuts torch's CUDA graph trees down (their graphs and pools)
+        gc.collect()                 # the trees' reference cycles
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache() # back to the device, not kept by PyTorch's allocator
+
+    def predict_next(self, last_flattened_sample, action, log_video=True, route=None, static_cache=None):
+        """``static_cache``: ``(position, length)`` to run the step compiled, on a fixed-length
+        cache (``compile_imagination``; only where every token's route is fixed: the imagined
+        steps). ``position`` is the one-element tensor of the slot this step fills."""
         with torch.autocast(device_type=last_flattened_sample.device.type, dtype=torch.bfloat16, enabled=self.use_amp):
             if self._routing_live():
                 self.set_memory_route(route if route is not None else self._unobserved_route(last_flattened_sample))
-            dist_feat = self.storm_transformer.forward_with_kv_cache(last_flattened_sample, action)
+            transformer = self.storm_transformer
+            if static_cache is None:
+                dist_feat, prior_logits, transformer.kv_cache_list = self._next_step(
+                    last_flattened_sample, action, transformer.kv_cache_list)
+            else:
+                position, length = static_cache
+                if transformer.kv_cache_list[0].shape[1] < length:     # pad once, keep it fixed
+                    transformer.kv_cache_list = [
+                        F.pad(kv, (0, 0, 0, length - kv.shape[1])) for kv in transformer.kv_cache_list]
+                memories = self._routed_memories()
+                dist_feat, prior_logits, transformer.kv_cache_list = self._compiled_static_step()(
+                    last_flattened_sample, action, transformer.kv_cache_list, position,
+                    [m.route for m in memories], [m.plan for m in memories])
             self.set_memory_route(None)
-            prior_logits = self.dist_head.forward_prior(dist_feat)
 
             # decoding
             prior_sample = self.stright_throught_gradient(prior_logits, sample_mode="random_sample")
@@ -422,8 +526,8 @@ class WorldModel(nn.Module):
             if self._routing_live():
                 self.set_memory_route(self._unobserved_route(latent))
             features = self.storm_transformer.forward_with_kv_cache(latent, action)
-            self.set_memory_route(None)
             logits = self.dist_head.forward_prior(features)
+            self.set_memory_route(None)
             next_latent = self.flatten_sample(self.stright_throught_gradient(logits))
             image = self.image_decoder(next_latent)
         return image, next_latent
@@ -458,6 +562,9 @@ class WorldModel(nn.Module):
         self.init_imagine_buffer(imagine_batch_size, imagine_batch_length, dtype=self.tensor_dtype, device=device)
         obs_hat_list = []
 
+        compiled = self.compile_imagination is not None
+        if compiled and torch.cuda.is_available():
+            torch.compiler.cudagraph_mark_step_begin()   # this rollout's graphs may reuse the last one's memory
         self.storm_transformer.reset_kv_cache_list(imagine_batch_size, dtype=self.tensor_dtype, device=device)
         # context
         context_latent = self.encode_obs(sample_obs)
@@ -482,8 +589,13 @@ class WorldModel(nn.Module):
             action = agent.sample(torch.cat([self.latent_buffer[:, i:i+1], self.hidden_buffer[:, i:i+1]], dim=-1))
             self.action_buffer[:, i:i+1] = action
 
+            static = None
+            if compiled:   # slot context + i of a cache as long as the whole rollout
+                static = (torch.full((1,), sample_obs.shape[1] + i, dtype=torch.long, device=sample_obs.device),
+                          sample_obs.shape[1] + imagine_batch_length)
             last_obs_hat, last_reward_hat, last_termination_hat, last_latent, last_dist_feat = self.predict_next(
-                self.latent_buffer[:, i:i+1], self.action_buffer[:, i:i+1], log_video=log_video)
+                self.latent_buffer[:, i:i+1], self.action_buffer[:, i:i+1], log_video=log_video,
+                static_cache=static)
 
             self.latent_buffer[:, i+1:i+2] = last_latent
             self.hidden_buffer[:, i+1:i+2] = last_dist_feat
@@ -549,9 +661,9 @@ class WorldModel(nn.Module):
             if self._routing_live():
                 self.set_memory_route(self._observed_route(embedding))
             dist_feat = self.storm_transformer(flattened_sample, action, temporal_mask)
-            self.set_memory_route(None)
             if backbone:
                 prior_logits = self.dist_head.forward_prior(dist_feat)
+            self.set_memory_route(None)
             # decoding reward and termination with dist_feat
             if heads:
                 reward_hat = self.reward_decoder(dist_feat)
